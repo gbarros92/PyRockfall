@@ -960,6 +960,99 @@ def test_run_blocks_stop_at_the_bottom_of_a_steep_v_notch():
     assert in_notch.sum() > 0
 
 
+def _inside_rock(nodes, pts, tol=1e-6):
+    """(P,) True for points below the profile `nodes` (overhangs allowed)."""
+    bottom = nodes[:, 1].min() - 10.0
+    left, right = nodes[:, 0].min() - 10.0, nodes[:, 0].max() + 10.0
+    poly = np.vstack([nodes, [right, nodes[-1, 1]], [right, bottom], [left, bottom], [left, nodes[0, 1]]])
+    x, y = pts[:, 0][:, None], pts[:, 1][:, None]
+    x0, y0 = poly[:, 0][None, :], poly[:, 1][None, :]
+    x1, y1 = np.roll(poly[:, 0], -1)[None, :], np.roll(poly[:, 1], -1)[None, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cross = ((y0 > y) != (y1 > y)) & (x < x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+    inside = np.sum(cross, axis=1) % 2 == 1
+    # distance to the profile, so points on the surface do not count
+    a, b = nodes[:-1], nodes[1:]
+    ab = b - a
+    t = np.clip(np.einsum("pek,ek->pe", pts[:, None, :] - a[None], ab) / np.sum(ab**2, axis=1), 0.0, 1.0)
+    d = np.linalg.norm(pts[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=2).min(axis=1)
+    on_profile = (pts[:, 0] >= nodes[:, 0].min()) & (pts[:, 0] <= nodes[:, 0].max())
+    return inside & (d > tol) & on_profile
+
+
+def test_contact_across_node_at_a_v_notch():
+    # V-notch at node 1: a block leaving element 0 from that node into
+    # element 1 hits element 1; leaving it into the air it really falls.
+    nodes = np.array([[0.0, 10.0], [10.0, 0.0], [20.0, 10.0]])
+    a = make_analysis(slope=pr.Slope(pr.Geometry(nodes=nodes), materials=pr.Material(name="A")))
+    a._ndim = 2
+    profiles = nodes.T[:, :, None]
+    pos = np.array([[10.0, 10.0, 10.0, 5.0], [0.0, 0.0, 0.0, 5.0]])
+    vel = np.array([[3.0, -1.0, 0.0, 3.0], [-1.0, 3.0, 0.0, -1.0]])
+    out = a._contactAcrossNode(pos, vel, np.array([0, 0, 0, 0]), profiles)
+    # into element 1 / up the notch into the air / at rest, pushed into
+    # element 1 by gravity / mid-element: not at a node
+    np.testing.assert_array_equal(out, [1, 0, 1, 0])
+
+
+def test_contact_across_node_at_a_convex_corner_is_a_real_fall():
+    nodes = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, -10.0]])
+    a = make_analysis(slope=pr.Slope(pr.Geometry(nodes=nodes), materials=pr.Material(name="A")))
+    a._ndim = 2
+    pos = np.array([[10.0], [0.0]])
+    vel = np.array([[1.0], [-2.0]])   # towards the rock side of element 1's support line
+    out = a._contactAcrossNode(pos, vel, np.array([0]), nodes.T[:, :, None])
+    np.testing.assert_array_equal(out, [0])
+
+
+def test_run_blocks_never_pass_through_v_notches():
+    # Zig-zag face from a field profile (bulga), with V-notches and an
+    # overhanging arm (nodes 6-8). Blocks leaving an element from a V-node
+    # used to miss the other element (its crossing at t ~ 0 is skipped as
+    # the take-off), fly through the rock and drop to the floor; others
+    # slid along the underside of the overhang.
+    nodes = np.array([
+        [-16.680607, 22.767200], [-17.005277, 22.044787], [-16.388837, 21.935183], [-16.205789, 21.334430],
+        [-16.092268, 20.951689], [-15.754319, 20.539616], [-16.457413, 20.013806], [-15.546909, 19.670750],
+        [-16.120534, 18.842287], [-15.470320, 19.161299], [-15.206468, 18.659492], [-15.128034, 18.093306],
+        [-15.418731, 17.464482], [-15.302915, 16.632842], [-14.721014, 16.862653], [-14.468873, 16.525310],
+        [-5.0, 15.5],
+    ])
+    material = pr.Material(name="A", normalRestitution=0.3, tangentialRestitution=0.82, frictionAngle=35.0)
+    slope = pr.Slope(pr.Geometry(nodes=nodes), materials=material)
+
+    rock = pr.Rock(name="R", mass=1000.0, density=2700.0)
+    seeder = pr.LineSeeder(points=np.array([[-16.9, -16.2], [23.5, 23.5]]), rocks=[rock])  # above the crest
+    seeder.numberOfRocks = 300
+    seeder.translationalVelocity = [stats.Uniform(0.0, 2.0), -1.0]
+    seeder.angularVelocity = [0.0]
+
+    a = Analysis()
+    a.seeders = [seeder]
+    a.slope = slope
+    a.considerRotationalVelocity = True
+    a.scaleByVelocity = True
+    a.useSpecificSeed = True
+    a.specificSeed = 1
+    a.maxIter = 1000
+
+    slide = a._slide
+    normals_slid_on = []
+    def spy(pos, vt, n, *args):
+        normals_slid_on.append(n[-1].copy())
+        return slide(pos, vt, n, *args)
+    a._slide = spy
+
+    a.run()
+
+    P = a.trajectories._position_history                     # (T, 2, S)
+    pts = P.transpose(2, 0, 1).reshape(-1, 2)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    assert not np.any(_inside_rock(nodes, pts, tol=1e-6))
+    assert P[-1, 1, :].min() > slope.floor + 1e-6           # none dropped to the floor
+    assert np.concatenate(normals_slid_on).min() > 0.0      # no sliding under an overhang
+
+
 def test_isSliding_needs_more_than_the_stopped_velocity_per_step():
     # A block at rest starts sliding only when the net tangential
     # acceleration gains more than stoppedVelocity in one step: below that

@@ -647,6 +647,77 @@ class Analysis:
         trapped = cand & (pts[-1, other, ar] > y_node) & (pts[-1, nb_other, ar] > y_node)
         return trapped
 
+    def _contactAcrossNode(
+        self,
+        pos: np.ndarray,       # (D,S) positions of blocks leaving an element
+        vel: np.ndarray,       # (D,S) their velocities
+        elem_id: np.ndarray,   # (S,) the elements they leave
+        profiles: np.ndarray,  # (D,M,1) or (D,M,S) node samples
+    ) -> np.ndarray:
+        """
+        (S,) The element each block is really in contact with: the element
+        across the node it sits on when that node is concave (a V) and the
+        block moves into that element, else `elem_id`.
+
+        A block leaving an element from its end node starts on the support
+        lines of both elements meeting there. The flight search skips
+        crossings at t ~ 0 (the take-off from the element left), so at a V
+        it misses the other element too, flies through it and falls inside
+        the rock down to the floor. Such a block is not airborne: it hits
+        the other element right away. Only 2D polylines are handled.
+        """
+        S = pos.shape[1]
+        out = np.asarray(elem_id, dtype=int).copy()
+        if self._ndim != 2 or S == 0:
+            return out
+
+        elems = np.asarray(self.slope.elements, dtype=int)
+        pts = self.slope.getSamples(profiles, S=S)                 # (2,M,S)
+        ar = np.arange(S)
+        i_idx = elems[out, 0]
+        j_idx = elems[out, 1]
+        Pi = pts[:, i_idx, ar]
+        Pj = pts[:, j_idx, ar]
+        di = np.linalg.norm(pos - Pi, axis=0)
+        dj = np.linalg.norm(pos - Pj, axis=0)
+        at_j = dj <= di
+        node = np.where(at_j, j_idx, i_idx)
+        dist = np.where(at_j, dj, di)
+        L = np.linalg.norm(Pj - Pi, axis=0)
+        # On the node, or so close that crossing the other element takes
+        # less than the root-finding tolerance
+        speed = np.linalg.norm(vel, axis=0)
+        cand = dist <= np.maximum(self.tolerance, 1e-9 * L) + 10.0 * self.tolerance * speed
+        if not np.any(cand):
+            return out
+
+        # The neighbouring element across that node (elem±1 for a polyline)
+        nb = np.where(at_j, out + 1, out - 1)
+        ok = (nb >= 0) & (nb < elems.shape[0])
+        nb = np.clip(nb, 0, elems.shape[0] - 1)
+        a, b = elems[nb, 0], elems[nb, 1]
+        cand &= ok & ((a == node) | (b == node))
+        if not np.any(cand):
+            return out
+        nb_far = np.where(a == node, b, a)
+
+        def normal(p, q):  # unit normal of edge p->q, pointing to the air
+            e = q - p
+            n = np.stack((-e[1], e[0]))
+            return n / np.maximum(np.linalg.norm(n, axis=0), 1e-300)
+
+        n_el = normal(Pi, Pj)
+        n_nb = normal(pts[:, a, ar], pts[:, b, ar])
+        P_node = pts[:, node, ar]
+        # Concave node: the neighbour rises to the air side of this element
+        concave = np.sum(n_el * (pts[:, nb_far, ar] - P_node), axis=0) > 0.0
+        vn_nb = np.sum(vel * n_nb, axis=0)
+        gn_nb = self.gravity * n_nb[-1]
+        into = (vn_nb < 0.0) | ((vn_nb <= 0.0) & (gn_nb < 0.0))
+        hit = cand & concave & into
+        out[hit] = nb[hit]
+        return out
+
     def _slide(
         self,
         pos,     # (D,S) positions at contact
@@ -1082,6 +1153,7 @@ class Analysis:
             is_on_el = element_id >= 0
             is_falling = (~is_on_el) & (element_id != FLOOR_ELEMENT_ID)
             is_sliding = np.full_like(is_on_el, False, dtype=bool)
+            is_switching = np.full_like(is_on_el, False, dtype=bool)
             if np.any(is_on_el):
                 # get samples on elements
                 pos_on_el, vel_on_el, acc_on_el, w_on_el, rp_on_el, t_on_el, id_on_el, pro_on_el, sn_on_el = getSubSamples(is_on_el,
@@ -1151,6 +1223,9 @@ class Analysis:
                 if np.any(is_low):
                     vt_low, normal_low, phi_low = getSubSamples(is_low, vt_on_el, normal_on_el, mp_on_el[2])
                     setSubSamples(is_low, (self._isSliding(vt_low, normal_low, phi_low),), is_sliding_on_el)
+                # nothing holds a block against an overhanging face (normal
+                # pointing down): it falls off it instead of sliding along it
+                is_sliding_on_el &= normal_on_el[-1] > 0.0
 
                 # blocks at the bottom of a V-notch stay there
                 if np.any(is_sliding_on_el):
@@ -1187,9 +1262,22 @@ class Analysis:
                 is_falling_on_el = (~is_low & (vn_on_el > 0.0)) | (normal_on_el[-1] <= 0.0)
                 is_falling_on_el &= ~is_sliding_on_el
 
+                # a block leaving an element from a V-node into the other
+                # element is not airborne: it hits that element next step
+                is_switching_on_el = np.zeros_like(is_falling_on_el)
+                if np.any(is_falling_on_el):
+                    pro_f = pro_on_el[:, :, is_falling_on_el] if pro_on_el.shape[-1] > 1 else pro_on_el
+                    id_f = id_on_el[is_falling_on_el]
+                    id_new = self._contactAcrossNode(
+                        pos_on_el[:, is_falling_on_el], vel_on_el[:, is_falling_on_el], id_f, pro_f,
+                    )
+                    is_switching_on_el[is_falling_on_el] = id_new != id_f
+                    id_on_el[is_falling_on_el] = id_new
+                    is_falling_on_el &= ~is_switching_on_el
+
                 setSubSamples(is_on_el,
-                    (is_sliding_on_el, is_falling_on_el, pos_on_el, vel_on_el, acc_on_el, w_on_el, t_on_el, id_on_el),
-                    is_sliding, is_falling, position, velocity, acceleration, angular_velocity, time, element_id
+                    (is_sliding_on_el, is_switching_on_el, is_falling_on_el, pos_on_el, vel_on_el, acc_on_el, w_on_el, t_on_el, id_on_el),
+                    is_sliding, is_switching, is_falling, position, velocity, acceleration, angular_velocity, time, element_id
                 )
 
             # fall update
@@ -1236,7 +1324,7 @@ class Analysis:
                 segment_id[...,idx_keep] = seg_fall[...,good]
 
             # termination
-            if not (np.any(is_falling) or np.any(is_sliding)):
+            if not (np.any(is_falling) or np.any(is_sliding) or np.any(is_switching)):
                 break
             if self.maxIter > 0 and it >= self.maxIter:
                 break
